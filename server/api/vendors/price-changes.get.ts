@@ -1,5 +1,5 @@
 import { defineEventHandler } from "h3";
-import { and, desc, eq, gte, isNotNull, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { useDB } from "../../utils/db";
 import { productCache, productPriceHistory, vendors } from "../../utils/schema";
@@ -20,6 +20,16 @@ import { productCache, productPriceHistory, vendors } from "../../utils/schema";
 // which by the nature of change-only storage is usually *outside* the window.
 // Filtering first and lagging second would compare each change to the previous
 // change in the window and silently misreport the first one in every range.
+//
+// New products ride along, and they are the one place a first row *is* shown.
+// A first row is a new product only when it lands after its vendor's own first
+// recorded scrape: everything a vendor already sold when tracking began shares
+// that baseline run's timestamp (the recorder stamps a whole run with one
+// time), so those are the catalogue the tracker opened on, not arrivals. A
+// vendor seeded tomorrow therefore contributes no "new" products on its first
+// night, only on the nights after. Like the lag(), that baseline is a window
+// over the whole table, because a vendor's first scrape is almost always
+// outside the range being asked for.
 
 // Enough rows to cover any window a person will ask for -- the catalogue is
 // ~5,250 products and only moves a few prices a night -- while bounding what
@@ -42,6 +52,8 @@ const querySchema = z.object({
     .transform(value =>
       value === undefined ? [] : Array.isArray(value) ? value : [value]),
   q: z.string().max(200).optional(),
+  // Price moves, new products, or both.
+  kind: z.enum(["all", "changes", "new"]).default("all"),
   // Newest first by default. The other three exist because a page whose whole
   // purpose is spotting notable moves needs a way to ask for the big ones, and
   // sorting client-side would only reorder the current page -- which reads as
@@ -119,12 +131,16 @@ export default defineEventHandler(async (event) => {
       priceMicros: productPriceHistory.priceMicros,
       currency: productPriceHistory.currency,
       recordedAt: productPriceHistory.recordedAt,
+      vendorFirstAt: sql<Date>`min(${productPriceHistory.recordedAt}) over (
+        partition by ${productCache.vendorId}
+      )`.as("vendor_first_at"),
       previousMicros: sql<string | null>`lag(${productPriceHistory.priceMicros}) over (
         partition by ${productPriceHistory.productId}
         order by ${productPriceHistory.recordedAt}, ${productPriceHistory.id}
       )`.as("previous_micros")
     })
     .from(productPriceHistory)
+    .innerJoin(productCache, eq(productCache.id, productPriceHistory.productId))
     .as("ordered");
 
   const rows = await db
@@ -144,10 +160,18 @@ export default defineEventHandler(async (event) => {
     .innerJoin(vendors, eq(vendors.id, productCache.vendorId))
     .where(
       and(
-        isNotNull(ordered.previousMicros),
-        // The recorder only writes on a change, so this is insurance rather
-        // than a filter that should ever fire.
-        ne(ordered.priceMicros, sql`${ordered.previousMicros}`),
+        or(
+          and(
+            isNotNull(ordered.previousMicros),
+            // The recorder only writes on a change, so this is insurance
+            // rather than a filter that should ever fire.
+            ne(ordered.priceMicros, sql`${ordered.previousMicros}`)
+          ),
+          and(
+            isNull(ordered.previousMicros),
+            gt(ordered.recordedAt, sql`${ordered.vendorFirstAt}`)
+          )
+        ),
         gte(ordered.recordedAt, from),
         lt(ordered.recordedAt, to)
       )
@@ -177,9 +201,12 @@ export default defineEventHandler(async (event) => {
 
     // The lag() column has no drizzle type mapper behind it, so pg hands the
     // bigint back as a string where the mapped column beside it is a number.
-    const previous = Number(row.previousMicros);
+    // Null is a new product: the query only lets a first row through when it
+    // postdates its vendor's baseline scrape.
+    const isNew = row.previousMicros === null;
+    const previous = isNew ? null : Number(row.previousMicros);
     const current = row.priceMicros;
-    if (!Number.isFinite(previous)) return [];
+    if (previous !== null && !Number.isFinite(previous)) return [];
 
     const image
       = typeof product?.image === "string"
@@ -197,11 +224,15 @@ export default defineEventHandler(async (event) => {
       url: productUrl(row.vendorHostname, row.vendorType, product?.handle),
       image,
       currency: row.currency,
-      previousPrice: previous / 1_000_000,
+      kind: isNew ? ("new" as const) : ("change" as const),
+      previousPrice: previous === null ? null : previous / 1_000_000,
       newPrice: current / 1_000_000,
-      absolute: (current - previous) / 1_000_000,
+      absolute: previous === null ? null : (current - previous) / 1_000_000,
       // Guarded because a product that was genuinely free has no percentage.
-      percent: previous === 0 ? null : ((current - previous) / previous) * 100,
+      percent:
+        previous === null || previous === 0
+          ? null
+          : ((current - previous) / previous) * 100,
       changedAt: row.recordedAt.toISOString()
     }];
   });
@@ -218,19 +249,37 @@ export default defineEventHandler(async (event) => {
   }
 
   const selected = new Set(query.vendors);
-  const filtered = selected.size
+  const byVendor = selected.size
     ? matched.filter(change => selected.has(change.vendorName))
     : matched;
 
-  // Sorted over the whole filtered set, before the page is cut out of it.
+  // The kind filter comes after the vendor one and the summary counts are
+  // taken from byVendor, so the line reading "12 changes · 3 new" stays true
+  // while either half is hidden -- the same reasoning as the vendor facets.
+  const wanted = query.kind === "new" ? "new" : "change";
+  const filtered = query.kind === "all"
+    ? byVendor
+    : byVendor.filter(change => change.kind === wanted);
+
+  // Sorted over the whole filtered set, before the page is cut out of it. A
+  // new product has no movement to rank, so the movement sorts sink it below
+  // every real change rather than ranking it as a 0% move in the middle.
+  // Array.prototype.sort is stable, so they stay newest-first among
+  // themselves.
+  const byPercent = (score: (percent: number) => number) =>
+    (a: typeof filtered[number], b: typeof filtered[number]) => {
+      if (a.percent === null || b.percent === null) {
+        return (a.percent === null ? 1 : 0) - (b.percent === null ? 1 : 0);
+      }
+      return score(a.percent) - score(b.percent);
+    };
   const sorted = [...filtered];
   if (query.sort === "drop") {
-    sorted.sort((a, b) => (a.percent ?? 0) - (b.percent ?? 0));
+    sorted.sort(byPercent(percent => percent));
   } else if (query.sort === "rise") {
-    sorted.sort((a, b) => (b.percent ?? 0) - (a.percent ?? 0));
+    sorted.sort(byPercent(percent => -percent));
   } else if (query.sort === "movement") {
-    sorted.sort(
-      (a, b) => Math.abs(b.percent ?? 0) - Math.abs(a.percent ?? 0));
+    sorted.sort(byPercent(percent => -Math.abs(percent)));
   }
 
   const start = (query.page - 1) * query.limit;
@@ -240,8 +289,9 @@ export default defineEventHandler(async (event) => {
     total: filtered.length,
     // Counted across the whole filtered range, not the page, so the summary
     // line describes the answer rather than the slice of it on screen.
-    increases: filtered.filter(change => change.absolute > 0).length,
-    decreases: filtered.filter(change => change.absolute < 0).length,
+    increases: byVendor.filter(change => (change.absolute ?? 0) > 0).length,
+    decreases: byVendor.filter(change => (change.absolute ?? 0) < 0).length,
+    newProducts: byVendor.filter(change => change.kind === "new").length,
     page: query.page,
     limit: query.limit,
     from: from.toISOString(),
