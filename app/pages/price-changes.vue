@@ -9,7 +9,7 @@ definePageMeta({
 
 const pageTitle = "Price Changes";
 const pageDescription
-  = "Every price move recorded across the tracked vendor catalogue.";
+  = "Every price move and new product recorded across the tracked vendor catalogue.";
 
 useSeoMeta({
   title: pageTitle,
@@ -25,9 +25,12 @@ interface PriceChange {
   url: string | null;
   image: string | null;
   currency: string;
-  previousPrice: number;
+  // "new" is a product first seen after its vendor was already being tracked,
+  // which has a price but nothing to compare it with.
+  kind: "change" | "new";
+  previousPrice: number | null;
   newPrice: number;
-  absolute: number;
+  absolute: number | null;
   percent: number | null;
   changedAt: string;
 }
@@ -37,6 +40,7 @@ interface PriceChangeResponse {
   total: number;
   increases: number;
   decreases: number;
+  newProducts: number;
   page: number;
   limit: number;
   from: string;
@@ -71,6 +75,7 @@ const fromDate = useRouteQuery<string>("from", daysAgo(DEFAULT_DAYS));
 const toDate = useRouteQuery<string>("to", isoDay(new Date()));
 const selectedVendors = useRouteQuery<string[]>("vendors", []);
 const searchTerm = useRouteQuery<string>("q", "");
+const kind = useRouteQuery<"all" | "changes" | "new">("kind", "all");
 const sortBy = useRouteQuery<"recent" | "drop" | "rise" | "movement">(
   "sort",
   "recent",
@@ -87,6 +92,7 @@ const { data, status, error } = await useFetch<PriceChangeResponse>(
       to: toDate,
       vendors: selectedVendors,
       q: debouncedSearch,
+      kind,
       sort: sortBy,
       page,
       limit: 50,
@@ -97,7 +103,7 @@ const { data, status, error } = await useFetch<PriceChangeResponse>(
 
 // Any change to what is being asked puts you back on the first page -- staying
 // on page 7 of a result set that now has two pages shows an empty table.
-watch([fromDate, toDate, selectedVendors, debouncedSearch, sortBy], () => {
+watch([fromDate, toDate, selectedVendors, debouncedSearch, kind, sortBy], () => {
   page.value = 1;
 });
 
@@ -110,6 +116,18 @@ const vendorOptions = computed(() =>
     value: vendor.name,
   })),
 );
+
+// Counts in the labels, as the vendor menu has them, so picking one half does
+// not hide how big the other is.
+const kindOptions = computed(() => {
+  const changeCount = (data.value?.increases ?? 0) + (data.value?.decreases ?? 0);
+  const newCount = data.value?.newProducts ?? 0;
+  return [
+    { label: "Changes and new", value: "all" },
+    { label: data.value ? `Price changes (${changeCount})` : "Price changes", value: "changes" },
+    { label: data.value ? `New products (${newCount})` : "New products", value: "new" },
+  ];
+});
 
 const sortOptions = [
   { label: "Most recent", value: "recent" },
@@ -138,6 +156,7 @@ const hasFilters = computed(
   () =>
     selectedVendors.value.length > 0
     || Boolean(searchTerm.value)
+    || kind.value !== "all"
     || sortBy.value !== "recent"
     || !isPresetActive(DEFAULT_DAYS),
 );
@@ -145,6 +164,7 @@ const hasFilters = computed(
 function clearFilters() {
   selectedVendors.value = [];
   searchTerm.value = "";
+  kind.value = "all";
   sortBy.value = "recent";
   applyPreset(DEFAULT_DAYS);
 }
@@ -195,7 +215,7 @@ function openPriceHistory(change: PriceChange) {
     <UPageHero
       :ui="{ container: 'py-10 sm:py-32' }"
       title="Price Changes"
-      description="Every price move recorded across the tracked vendor catalogue"
+      description="Every price move and new product recorded across the tracked vendor catalogue"
     />
 
     <UContainer class="py-8">
@@ -243,6 +263,13 @@ function openPriceHistory(change: PriceChange) {
           />
 
           <USelectMenu
+            v-model="kind"
+            :items="kindOptions"
+            value-key="value"
+            class="w-52"
+          />
+
+          <USelectMenu
             v-model="sortBy"
             :items="sortOptions"
             value-key="value"
@@ -286,13 +313,16 @@ function openPriceHistory(change: PriceChange) {
         class="flex flex-wrap items-baseline gap-x-4 gap-y-1 mb-4 text-sm"
       >
         <p class="text-muted">
-          {{ total }} change{{ total === 1 ? "" : "s" }}
+          {{ total }} result{{ total === 1 ? "" : "s" }}
         </p>
         <p v-if="data && data.decreases > 0" class="text-success">
           {{ data.decreases }} decrease{{ data.decreases === 1 ? "" : "s" }}
         </p>
         <p v-if="data && data.increases > 0" class="text-error">
           {{ data.increases }} increase{{ data.increases === 1 ? "" : "s" }}
+        </p>
+        <p v-if="data && data.newProducts > 0" class="text-info">
+          {{ data.newProducts }} new product{{ data.newProducts === 1 ? "" : "s" }}
         </p>
       </div>
 
@@ -308,10 +338,13 @@ function openPriceHistory(change: PriceChange) {
           name="i-lucide-chart-no-axes-combined"
           class="w-12 h-12 mx-auto mb-4 text-muted"
         />
-        <h3 class="text-lg font-medium mb-2">No price changes in this range</h3>
+        <h3 class="text-lg font-medium mb-2">
+          {{ kind === "new" ? "No new products in this range" : "No price changes in this range" }}
+        </h3>
         <p class="text-muted">
-          Prices are checked once a night, and only moves are recorded — a quiet
-          range is a real answer. Try widening the dates or clearing filters.
+          Catalogues are checked once a night, and only moves and new arrivals
+          are recorded — a quiet range is a real answer. Try widening the dates
+          or clearing filters.
         </p>
       </UPageCard>
 
@@ -350,9 +383,13 @@ function openPriceHistory(change: PriceChange) {
           </template>
 
           <template #previousPrice-cell="{ row }">
-            <span class="text-muted line-through">
+            <span
+              v-if="row.original.previousPrice !== null"
+              class="text-muted line-through"
+            >
               {{ formatPrice(row.original.previousPrice, row.original.currency) }}
             </span>
+            <span v-else class="text-muted">—</span>
           </template>
 
           <template #newPrice-cell="{ row }">
@@ -363,6 +400,16 @@ function openPriceHistory(change: PriceChange) {
 
           <template #percent-cell="{ row }">
             <UBadge
+              v-if="row.original.absolute === null"
+              size="sm"
+              variant="subtle"
+              color="info"
+              icon="i-lucide-sparkles"
+            >
+              New product
+            </UBadge>
+            <UBadge
+              v-else
               size="sm"
               variant="subtle"
               :color="row.original.absolute > 0 ? 'error' : 'success'"
@@ -410,7 +457,9 @@ function openPriceHistory(change: PriceChange) {
       <p class="text-xs text-muted mt-6">
         Prices are checked once a night and only changes are stored, so a change
         is dated the night it was first seen — not necessarily the day the
-        vendor made it.
+        vendor made it. A product is new when it first appears in a vendor's
+        catalogue after that vendor was already being tracked; whatever a vendor
+        sold when tracking began is not counted.
       </p>
     </UContainer>
 
