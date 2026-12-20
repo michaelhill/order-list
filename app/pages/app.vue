@@ -81,9 +81,27 @@
                   {{ column.description }}
                 </p>
               </div>
-              <UBadge variant="soft" :color="column.color">
-                {{ formatCurrencyFromCents(column.totalCents) ?? '$0.00' }}
-              </UBadge>
+              <div class="flex shrink-0 items-center gap-1">
+                <UButton
+                  v-if="column.orders.length > 0"
+                  size="xs"
+                  variant="ghost"
+                  color="neutral"
+                  :icon="
+                    column.allCollapsed
+                      ? 'i-lucide-chevrons-up-down'
+                      : 'i-lucide-chevrons-down-up'
+                  "
+                  :title="column.allCollapsed ? 'Expand all' : 'Collapse all'"
+                  :aria-label="
+                    `${column.allCollapsed ? 'Expand' : 'Collapse'} all ${column.label} orders`
+                  "
+                  @click="setAllCollapsed(column.orders, !column.allCollapsed)"
+                />
+                <UBadge variant="soft" :color="column.color">
+                  {{ formatCurrencyFromCents(column.totalCents) ?? '$0.00' }}
+                </UBadge>
+              </div>
             </div>
 
             <div
@@ -128,6 +146,7 @@
               >
                 <OrderCard
                   :order="order"
+                  :collapsed="isCollapsed(order)"
                   :updating="isOrderUpdating(order.id)"
                   :deleting="isOrderDeleting(order.id)"
                   @advance="advanceOrder"
@@ -140,6 +159,7 @@
                   @part-dragstart="onPartDragStart"
                   @part-dragend="onPartDragEnd"
                   @open-details="openDetails"
+                  @toggle-collapse="toggleCollapsed"
                 />
               </div>
             </div>
@@ -241,9 +261,29 @@
             @drop="onCardDrop($event, order)"
           >
             <div
-              class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200/70 p-3 dark:border-gray-800/70"
+              class="flex flex-wrap items-center justify-between gap-3 border-b p-3 transition-colors duration-200 motion-reduce:transition-none"
+              :class="
+                isCollapsed(order)
+                  ? 'border-transparent'
+                  : 'border-gray-200/70 dark:border-gray-800/70'
+              "
             >
               <div class="flex items-center gap-3">
+                <UButton
+                  size="xs"
+                  variant="ghost"
+                  color="neutral"
+                  icon="i-lucide-chevron-down"
+                  :ui="{
+                    leadingIcon: [
+                      'transition-transform duration-200 motion-reduce:transition-none',
+                      isCollapsed(order) ? '-rotate-90' : '',
+                    ],
+                  }"
+                  :aria-label="isCollapsed(order) ? 'Expand order' : 'Collapse order'"
+                  :aria-expanded="!isCollapsed(order)"
+                  @click="toggleCollapsed(order)"
+                />
                 <UIcon name="i-lucide-store" class="text-gray-500" />
                 <div>
                   <p class="font-semibold text-gray-900 dark:text-white">
@@ -301,6 +341,18 @@
               </div>
             </div>
 
+            <!-- Animated rather than removed; see OrderCard for the
+                 grid-rows technique and why the content is inert. -->
+            <div
+              class="grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none"
+              :class="
+                isCollapsed(order)
+                  ? 'grid-rows-[0fr] opacity-0'
+                  : 'grid-rows-[1fr] opacity-100'
+              "
+              :inert="isCollapsed(order) || undefined"
+            >
+              <div class="min-h-0 overflow-hidden">
             <div
               v-if="orderHasDetails(order)"
               class="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-gray-200/70 px-3 py-2 text-xs text-gray-500 dark:border-gray-800/70"
@@ -405,6 +457,8 @@
                 </tr>
               </tbody>
             </table>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -628,6 +682,11 @@ const filteredItemCount = computed(() =>
   filteredOrders.value.reduce((sum, o) => sum + o.itemCount, 0),
 );
 
+// Which orders show only their header. Shared by the board and the table, so
+// folding an order in one view folds it in the other.
+const { isCollapsed, toggle: toggleCollapsed, setAll: setAllCollapsed }
+  = useOrderCollapse();
+
 const boardColumns = computed(() =>
   statuses.map((status) => {
     const orders = filteredOrders.value.filter((o) => o.status === status.key);
@@ -635,6 +694,7 @@ const boardColumns = computed(() =>
       ...status,
       orders,
       totalCents: orders.reduce((sum, o) => sum + o.grandTotalCents, 0),
+      allCollapsed: orders.length > 0 && orders.every(isCollapsed),
     };
   }),
 );
