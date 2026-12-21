@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useMounted } from '@vueuse/core'
 import { TinyColor } from '@ctrl/tinycolor'
 import { useStatusLookup } from '~/composables/status'
 import { carrierTrackingUrl } from '~/utils/tracking'
@@ -10,6 +11,9 @@ const props = defineProps<{
   order: Order
   updating?: boolean
   deleting?: boolean
+  // Header only: vendor, part count, total and status. Still a drop target
+  // for parts, since that is handled by the wrapper around the card.
+  collapsed?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -23,7 +27,23 @@ const emit = defineEmits<{
   'part-dragstart': [payload: { order: Order, item: OrderItem }]
   'part-dragend': []
   'open-details': [order: Order]
+  'toggle-collapse': [order: Order]
 }>()
+
+// Shown on arrived orders, which are the ones that fold away -- so a
+// collapsed card still says when it came in. Browser-only: /app renders on the
+// server with the orders already fetched, and the droplet's UTC day and the
+// viewer's local one differ for anything marked arrived in a US evening, which
+// would be a hydration mismatch.
+const mounted = useMounted()
+const arrivedLabel = computed(() => {
+  if (!mounted.value) return null
+  if (props.order.status !== 'arrived' || !props.order.arrivedAt) return null
+  return new Date(props.order.arrivedAt).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric'
+  })
+})
 
 // Whether any post-order detail (tracking / shipping / tax / payment) is set.
 const hasDetails = computed(
@@ -81,11 +101,37 @@ const textColor = (colorStr: string) => {
 </script>
 
 <template>
-  <UCard>
+  <!-- The body is always rendered and animates its height instead of being
+       removed: UCard only renders a section whose slot is passed, so removing
+       it can only ever be instant. Its padding moves inside the animated
+       region, which has to reach a true zero, and the divider above it fades
+       out rather than leaving a line under the header. -->
+  <UCard
+    :ui="{
+      root: collapsed ? 'divide-transparent' : '',
+      body: 'p-0 sm:p-0 transition-colors duration-200 motion-reduce:transition-none'
+    }"
+  >
     <template #header>
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="flex items-center gap-2">
+            <UButton
+              size="xs"
+              variant="ghost"
+              color="neutral"
+              class="-ml-1 shrink-0"
+              icon="i-lucide-chevron-down"
+              :ui="{
+                leadingIcon: [
+                  'transition-transform duration-200 motion-reduce:transition-none',
+                  collapsed ? '-rotate-90' : ''
+                ]
+              }"
+              :aria-label="collapsed ? 'Expand order' : 'Collapse order'"
+              :aria-expanded="!collapsed"
+              @click="emit('toggle-collapse', order)"
+            />
             <span
               class="shrink-0 cursor-grab text-gray-400 active:cursor-grabbing"
               draggable="true"
@@ -103,6 +149,9 @@ const textColor = (colorStr: string) => {
           <p class="text-xs text-gray-500">
             {{ order.itemCount }} {{ order.itemCount === 1 ? 'part' : 'parts' }}
             · opened by {{ order.requestedByName ?? 'unknown' }}
+            <template v-if="arrivedLabel">
+              · arrived {{ arrivedLabel }}
+            </template>
           </p>
         </div>
         <div class="text-right shrink-0">
@@ -121,6 +170,16 @@ const textColor = (colorStr: string) => {
       </div>
     </template>
 
+    <!-- grid-template-rows 0fr -> 1fr animates to the content's real height,
+         which a max-height trick can only guess at. inert takes the hidden
+         buttons out of the tab order and away from screen readers. -->
+    <div
+      class="grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none"
+      :class="collapsed ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100'"
+      :inert="collapsed || undefined"
+    >
+      <div class="min-h-0 overflow-hidden">
+        <div class="p-4 sm:p-6">
     <div class="space-y-2">
       <div
         v-for="item in order.items"
@@ -241,8 +300,11 @@ const textColor = (colorStr: string) => {
         </UBadge>
       </div>
     </div>
+        </div>
 
-    <template #footer>
+        <!-- The footer lives in the same region so the card opens and closes
+             as one piece; styled as UCard's own footer and divider. -->
+        <div class="border-t border-default p-4 sm:px-6">
       <div class="flex flex-wrap justify-end gap-2">
         <VendorCartButton :order="order" />
         <UButton
@@ -286,6 +348,8 @@ const textColor = (colorStr: string) => {
           Delete
         </UButton>
       </div>
-    </template>
+        </div>
+      </div>
+    </div>
   </UCard>
 </template>
