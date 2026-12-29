@@ -6,6 +6,7 @@ import { orders, vendors } from "../../utils/schema";
 import { requireOrganizationContext } from "../../utils/session";
 import { getOrder } from "../../utils/order-service";
 import { notificationHelpers } from "../../utils/notification-helpers";
+import { postOrderStatusToSlack } from "../../utils/slack";
 
 type OrderInsert = typeof orders.$inferInsert;
 
@@ -27,7 +28,7 @@ const updateOrderSchema = z
   });
 
 export default defineEventHandler(async (event) => {
-  const { organizationId } = await requireOrganizationContext(event);
+  const { organizationId, user } = await requireOrganizationContext(event);
   const db = useDB();
   const id = event.context.params?.id;
 
@@ -106,6 +107,13 @@ export default defineEventHandler(async (event) => {
   }
 
   const order = await getOrder(id, organizationId);
+
+  // Uses the re-read order, which has the resolved vendor name and totals.
+  // Not awaited, so a slow Slack never holds up the response.
+  if (order && updates.status) {
+    void postOrderStatusToSlack(order, existingOrder.status, user.name);
+  }
+
   return {
     order,
     unchanged: Object.keys(updates).length === 0,
