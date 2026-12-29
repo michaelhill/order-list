@@ -155,6 +155,7 @@ Dev config lives in `.env` (gitignored). Most server code reads `process.env.*` 
 - `VENDORD_URL` — optional; where the scraper listens. Defaults to `http://localhost:3001` in dev and `http://localhost:3434` in production
 - `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` (`http://localhost:3000` in dev)
 - `RESEND_KEY` — transactional email; optional in dev (only used when sending invites/notifications)
+- `SLACK_WEBHOOK_URL` — optional; a Slack incoming webhook. When set, every order status change posts to its channel (`server/utils/slack.ts`); unset means no Slack at all. It is one webhook for the whole instance, so if a second organization is ever added, its orders post to the same channel. The URL is a credential: keep it out of logs and commits
 - `MEILISEARCH_HOST`, `MEILISEARCH_API_KEY`, `MEILISEARCH_INDEX` — product search; optional. `docker compose up -d` runs one locally on `127.0.0.1:7700`, so dev is `http://127.0.0.1:7700` with the key from `MEILISEARCH_API_KEY` (default `devsearchkey`)
 - `MEILISEARCH_EMBEDDER` — optional; the name of an embedder configured on the index. Set it to turn on hybrid (keyword + semantic) search, leave it unset for keyword only
 - `DIGIKEY_CLIENT_ID`, `DIGIKEY_CLIENT_SECRET`, `DIGIKEY_API_BASE` — DigiKey Product Information API v4 (developer.digikey.com); optional. Sandbox and production are separate apps with separate credentials, so `DIGIKEY_API_BASE` has to match the pair in use — `https://sandbox-api.digikey.com` or `https://api.digikey.com`. Unset means DigiKey parts fall back to the URL-derived name and SKU.
